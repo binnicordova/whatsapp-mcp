@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Manage the WhatsApp numbers linked to whatsapp-mcp.
+
+  ./wa-accounts list                 show accounts, phone, linked/online status
+  ./wa-accounts add NAME [--port N]  add a number: starts its bridge and opens the QR page
+  ./wa-accounts qr NAME              (re)open the QR page; re-links if the phone logged out
+  ./wa-accounts default NAME         account used when a tool call names none
+  ./wa-accounts start NAME|all       start bridge(s) now (normally automatic)
+  ./wa-accounts stop NAME|all        stop bridge(s)
+  ./wa-accounts restart NAME|all     restart bridge(s)
+  ./wa-accounts mode NAME|all on-demand|always
+                                     on-demand (default): started by the MCP when needed, exits
+                                     after idle_minutes; always: runs all the time (launchd service)
+  ./wa-accounts logs NAME            follow a bridge's log
+  ./wa-accounts remove NAME [--delete-data]
+  ./wa-accounts mcp                  register the single `whatsapp` MCP server with Claude Code
+                                     and print the JSON snippet for other MCP clients
+
+Each number has its own bridge process, store folder and port, listed in accounts.json.
+The one MCP server exposes them all and starts each bridge only when it is needed.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import webbrowser
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(REPO_DIR, "whatsapp-mcp-server"))
+import accounts_config as cfg  # noqa: E402
+
+BRIDGE_BIN = cfg.BRIDGE_BIN
+MCP_DIR = os.path.join(REPO_DIR, "whatsapp-mcp-server")
+IS_MAC = sys.platform == "darwin"
+UID = os.getuid()
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def find(name):
+    acct = next((a for a in cfg.list_accounts() if a.name == name), None)
+    if not acct:
+        die(f"no account named '{name}'. Run ./wa-accounts list")
+    return acct
+
+
+def ensure_config():
+    """Write accounts.json (adopting the original single account) if missing."""
+    if not os.path.exists(cfg.CONFIG_PATH):
+        cfg.save_config(cfg.load_config())
+        print(f"Created {cfg.CONFIG_PATH} with your existing account as 'main'.")
+
+
+def ensure_binary():
+    if not os.path.exists(BRIDGE_BIN):
+        print("Building the bridge…")
+        subprocess.run(["go", "build", "-o", BRIDGE_BIN, "."], cwd=cfg.BRIDGE_DIR, check=True)
+
+
+# ---- background service (launchd on macOS) ---------------------------------
+
+def plist_path(acct):
+    return os.path.expanduser(f"~/Library/LaunchAgents/{acct.service_label}.plist")
+
+
+def write_plist(acct):
+    args = "".join(f"\n        <string>{a}</string>" for a in acct.bridge_args())
+    os.makedirs(os.path.dirname(acct.log_file), exist_ok=True)
+    with open(plist_path(acct), "w") as f:
+        f.write(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{acct.service_label}</string>
+    <key>ProgramArguments</key>
+    <array>{args}
+    </array>
+    <key>WorkingDirectory</key>
+    <string>{cfg.BRIDGE_DIR}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- When unlinked, the bridge exits after each 3-min QR window; restart with a fresh QR -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>{acct.log_file}</string>
+    <key>StandardErrorPath</key>
+    <string>{acct.log_file}</string>
+</dict>
+</plist>
+""")
+
+
+def launchctl(*args, check=False):
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=check)
+
+
+def service_loaded(acct):
+    return launchctl("print", f"gui/{UID}/{acct.service_label}").returncode == 0
+
+
+def remove_launchd(acct):
+    if not IS_MAC:
+        return
+    if service_loaded(acct):
+        launchctl("bootout", f"gui/{UID}/{acct.service_label}")
+        time.sleep(1)
+    if os.path.exists(plist_path(acct)):
+        os.remove(plist_path(acct))
+
+
+def bridge_pids(acct):
+    pattern = f"whatsapp-bridge -store {acct.store} -port {acct.port}( |$)"
+    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+def start_service(acct):
+    """Install (always mode) or start (on-demand mode) the account's bridge."""
+    ensure_binary()
+    if acct.mode == "always" and IS_MAC:
+        write_plist(acct)
+        if service_loaded(acct):
+            launchctl("bootout", f"gui/{UID}/{acct.service_label}")
+            time.sleep(1)
+        r = launchctl("bootstrap", f"gui/{UID}", plist_path(acct))
+        if r.returncode != 0:
+            die(f"launchctl bootstrap failed: {r.stderr.strip()}")
+        return
+    remove_launchd(acct)  # on-demand: no login service
+    if not acct.bridge_online() and not bridge_pids(acct):
+        acct._start()
+
+
+def stop_service(acct):
+    if acct.mode == "always" and IS_MAC and service_loaded(acct):
+        launchctl("bootout", f"gui/{UID}/{acct.service_label}")
+    for pid in bridge_pids(acct):
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+    for _ in range(20):
+        if not bridge_pids(acct):
+            break
+        time.sleep(0.5)
+
+
+def restart_service(acct):
+    stop_service(acct)
+    start_service(acct)
+
+
+# ---- linking ----------------------------------------------------------------
+
+def open_qr_and_wait(acct, timeout=300):
+    print(f"Waiting for the QR code of '{acct.name}'…")
+    deadline = time.time() + 30
+    while not os.path.exists(acct.qr_page) and time.time() < deadline:
+        if acct.linked_device():
+            break
+        time.sleep(1)
+    if os.path.exists(acct.qr_page) and not acct.linked_device():
+        webbrowser.open("file://" + acct.qr_page)
+        print(f"Opened {acct.qr_page}\n"
+              "On the phone: WhatsApp > Settings > Linked devices > Link a device, then scan.")
+    elif not acct.linked_device():
+        print(f"No QR yet. Check the log: ./wa-accounts logs {acct.name}")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        dev = acct.linked_device()
+        if dev:
+            print(f"Linked: {dev[1] or '?'} (+{acct.phone()})")
+            return True
+        time.sleep(2)
+    print("Not linked yet. The QR page keeps refreshing; run "
+          f"./wa-accounts qr {acct.name} to wait again.")
+    return False
+
+
+# ---- commands -----------------------------------------------------------------
+
+def cmd_list(_):
+    ensure_config()
+    data = cfg.load_config()
+    default = cfg.resolve_account(None).name if data["accounts"] else None
+    rows = [("ACCOUNT", "PHONE", "NAME ON WHATSAPP", "LINKED", "RUNNING", "MODE", "PORT")]
+    for a in cfg.list_accounts():
+        s = a.status()
+        rows.append((a.name + (" *" if a.name == default else ""), "+" + s["phone"] if s["phone"] else "-",
+                     s["display_name"] or "-", "yes" if s["linked"] else "NO",
+                     "yes" if s["bridge_online"] else "no",
+                     a.mode + (f" ({a.idle_minutes}m idle)" if a.mode == "on-demand" else ""), str(a.port)))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)))
+    print("\n* default account. On-demand bridges start automatically when a tool needs them.")
+
+
+def cmd_add(args):
+    name = args.name.lower()
+    if not cfg.NAME_RE.match(name):
+        die("name must be lowercase letters, digits, - or _ (e.g. work, personal, sales)")
+    ensure_config()
+    data = cfg.load_config()
+    if any(e["name"] == name for e in data["accounts"]):
+        die(f"'{name}' already exists. Use ./wa-accounts qr {name} to re-link it.")
+    used = {cfg._account_from(e).port for e in data["accounts"]}
+    port = args.port or next(p for p in range(cfg.BASE_PORT, cfg.BASE_PORT + 100) if p not in used)
+    if port in used:
+        die(f"port {port} is already used by another account")
+    entry = {"name": name, "store": f"store-{name}", "port": port}
+    data["accounts"].append(entry)
+    cfg.save_config(data)
+    acct = cfg._account_from(entry)
+    print(f"Added '{name}' (store {acct.store}, port {port}).")
+    start_service(acct)
+    open_qr_and_wait(acct)
+    print("\nAvailable to the `whatsapp` MCP right away as account "
+          f"'{name}' (run ./wa-accounts mcp once if you haven't).")
+
+
+def cmd_qr(args):
+    acct = find(args.name)
+    if acct.linked_device():
+        print(f"'{acct.name}' is already linked to +{acct.phone()}. "
+              "To link a different phone, unlink it in WhatsApp (Linked devices) first.")
+        return
+    restart_service(acct)
+    open_qr_and_wait(acct)
+
+
+def cmd_default(args):
+    find(args.name)
+    data = cfg.load_config()
+    data["default"] = args.name
+    cfg.save_config(data)
+    print(f"Default account: {args.name}")
+
+
+def pick(name):
+    return cfg.list_accounts() if name == "all" else [find(name)]
+
+
+def cmd_start(args):
+    for a in pick(args.name):
+        try:
+            a.ensure_running()
+            print(f"{a.name}: running on port {a.port}")
+        except Exception as e:
+            print(f"{a.name}: {e}")
+
+
+def cmd_stop(args):
+    for a in pick(args.name):
+        stop_service(a)
+        print(f"{a.name}: stopped")
+
+
+def cmd_restart(args):
+    for a in pick(args.name):
+        stop_service(a)
+        if a.mode == "always":
+            start_service(a)
+        else:
+            a.ensure_running()
+        print(f"{a.name}: restarted")
+
+
+def cmd_mode(args):
+    data = cfg.load_config()
+    names = [e["name"] for e in data["accounts"]] if args.name == "all" else [find(args.name).name]
+    for e in data["accounts"]:
+        if e["name"] in names:
+            e["mode"] = args.mode
+    cfg.save_config(data)
+    for a in cfg.list_accounts():
+        if a.name in names:
+            stop_service(a)
+            if a.mode == "always":
+                start_service(a)
+            else:
+                remove_launchd(a)
+            print(f"{a.name}: {a.mode}")
+
+
+def cmd_logs(args):
+    os.execvp("tail", ["tail", "-n", "50", "-f", find(args.name).log_file])
+
+
+def cmd_remove(args):
+    acct = find(args.name)
+    stop_service(acct)
+    remove_launchd(acct)
+    data = cfg.load_config()
+    data["accounts"] = [e for e in data["accounts"] if e["name"] != acct.name]
+    if data.get("default") == acct.name:
+        data["default"] = data["accounts"][0]["name"] if data["accounts"] else None
+    cfg.save_config(data)
+    if args.delete_data:
+        shutil.rmtree(acct.store_path, ignore_errors=True)
+        print(f"Deleted {acct.store_path}")
+    else:
+        print(f"Kept data in {acct.store_path} (use --delete-data to remove it)")
+    print(f"Removed '{acct.name}'. Also unlink it on the phone: WhatsApp > Linked devices.")
+
+
+def cmd_mcp(_):
+    ensure_config()
+    uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    server = {"command": uv, "args": ["--directory", MCP_DIR, "run", "main.py"]}
+    if shutil.which("claude"):
+        subprocess.run(["claude", "mcp", "remove", "-s", "user", "whatsapp"], capture_output=True)
+        subprocess.run(["claude", "mcp", "add", "-s", "user", "whatsapp", "--", uv, *server["args"]], check=True)
+        print("Registered `whatsapp` with Claude Code (user scope). Restart Claude Code to load it.")
+    print("\nFor Claude Desktop, Cursor or any other MCP client, add:\n")
+    print(json.dumps({"mcpServers": {"whatsapp": server}}, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    a = sub.add_parser("add"); a.add_argument("name"); a.add_argument("--port", type=int); a.set_defaults(fn=cmd_add)
+    a = sub.add_parser("qr"); a.add_argument("name"); a.set_defaults(fn=cmd_qr)
+    a = sub.add_parser("default"); a.add_argument("name"); a.set_defaults(fn=cmd_default)
+    a = sub.add_parser("start"); a.add_argument("name"); a.set_defaults(fn=cmd_start)
+    a = sub.add_parser("stop"); a.add_argument("name"); a.set_defaults(fn=cmd_stop)
+    a = sub.add_parser("restart"); a.add_argument("name"); a.set_defaults(fn=cmd_restart)
+    a = sub.add_parser("mode"); a.add_argument("name"); a.add_argument("mode", choices=["on-demand", "always"])
+    a.set_defaults(fn=cmd_mode)
+    a = sub.add_parser("logs"); a.add_argument("name"); a.set_defaults(fn=cmd_logs)
+    a = sub.add_parser("remove"); a.add_argument("name"); a.add_argument("--delete-data", action="store_true")
+    a.set_defaults(fn=cmd_remove)
+    sub.add_parser("mcp").set_defaults(fn=cmd_mcp)
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

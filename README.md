@@ -106,6 +106,23 @@ Without this setup, you'll likely run into errors like:
 
 > `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
 
+### Multiple WhatsApp numbers
+
+One MCP server can use any number of linked WhatsApp numbers. Each number runs its own bridge (own store folder and port), listed in `accounts.json`:
+
+```bash
+./wa-accounts add work        # starts a bridge for it and opens a QR page in your browser; scan it from that phone
+./wa-accounts list            # phone, WhatsApp name, linked/online status of every number
+./wa-accounts default work    # number used when a tool call doesn't name one
+./wa-accounts qr work         # re-link after the phone logged the device out
+./wa-accounts mcp             # register the `whatsapp` MCP server with Claude Code + print JSON for other clients
+./wa-accounts remove work [--delete-data]
+```
+
+In the MCP, `list_accounts` shows the linked numbers and every other tool takes an optional `account` (account name, phone number or WhatsApp display name).
+
+Bridges run **on demand** by default: nothing runs and no port is open until a tool needs a number. The MCP then starts that number's bridge, which takes a few seconds and also fetches the messages that arrived while it was off. The bridge exits after `idle_minutes` (default 10) without use. Use `./wa-accounts mode <name|all> always` to keep a bridge running permanently instead (a launchd service on macOS). `./wa-accounts start|stop <name|all>` controls them by hand.
+
 ## Architecture Overview
 
 This application consists of two main components:
@@ -128,6 +145,7 @@ Once connected, you can interact with your WhatsApp contacts through Claude, lev
 
 Claude can access the following tools to interact with WhatsApp:
 
+- **list_accounts**: List the linked WhatsApp numbers (every other tool accepts an optional `account`)
 - **search_contacts**: Search for contacts by name or phone number
 - **list_messages**: Retrieve messages with optional filters and context
 - **list_chats**: List available chats with metadata
