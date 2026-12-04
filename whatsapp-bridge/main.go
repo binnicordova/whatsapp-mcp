@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -13,12 +14,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
+	"rsc.io/qr"
 
 	"bytes"
 
@@ -49,12 +53,12 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(storeDir, "messages.db")+"?_foreign_keys=on")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -562,7 +566,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join(storeDir, strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
 	// Get media info from the database
@@ -774,19 +778,95 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Health/readiness check, used by the MCP server to start bridges on demand
+	http.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		phone := ""
+		if client.Store.ID != nil {
+			phone = client.Store.ID.User
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"connected":         client.IsConnected(),
+			"logged_in":         client.IsLoggedIn(),
+			"offline_sync_done": offlineSynced.Load(),
+			"phone":             phone,
+		})
+	})
+
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		// Every request counts as activity for the idle timeout
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			touchActivity()
+			http.DefaultServeMux.ServeHTTP(w, r)
+		})
+		if err := http.ListenAndServe(serverAddr, handler); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
 }
 
+var (
+	lastActivity  atomic.Int64 // unix seconds of the last REST request
+	offlineSynced atomic.Bool  // offline message backlog has been delivered
+)
+
+func touchActivity() { lastActivity.Store(time.Now().Unix()) }
+
+// storeDir holds this account's databases and downloaded media.
+// Run one bridge per WhatsApp account, each with its own -store and -port.
+var storeDir = "store"
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// writeQRPage writes <store>/qr.html (auto-refreshing) and qr.png for linking.
+// An empty code marks the account as linked.
+func writeQRPage(code string) {
+	pngPath := filepath.Join(storeDir, "qr.png")
+	htmlPath := filepath.Join(storeDir, "qr.html")
+	body := `<h2>&#10003; Linked</h2><p>This account is connected. You can close this tab.</p>`
+	if code != "" {
+		c, err := qr.Encode(code, qr.L)
+		if err != nil {
+			return
+		}
+		c.Scale = 8
+		if err := os.WriteFile(pngPath, c.PNG(), 0644); err != nil {
+			return
+		}
+		body = `<h2>Scan with WhatsApp</h2><p>Phone: Settings &rarr; Linked devices &rarr; Link a device</p>` +
+			`<img src="qr.png?` + strconv.FormatInt(time.Now().UnixNano(), 10) + `" width="360" style="image-rendering:pixelated">` +
+			`<p style="color:#666">The code changes every ~20s; this page refreshes itself.</p>`
+	} else {
+		_ = os.Remove(pngPath)
+	}
+	name := filepath.Base(storeDir)
+	page := `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3">` +
+		`<title>WhatsApp ` + name + `</title><body style="font-family:-apple-system,sans-serif;text-align:center;padding:24px">` +
+		`<p style="color:#666">Account store: ` + name + `</p>` + body + `</body>`
+	_ = os.WriteFile(htmlPath, []byte(page), 0644)
+	if code != "" {
+		fmt.Printf("QR page: %s\n", htmlPath)
+	}
+}
+
 func main() {
+	defaultPort, _ := strconv.Atoi(envOr("WHATSAPP_BRIDGE_PORT", "8080"))
+	flag.StringVar(&storeDir, "store", envOr("WHATSAPP_STORE_DIR", "store"), "directory for this account's databases and media")
+	port := flag.Int("port", defaultPort, "port for the REST API")
+	idleTimeout := flag.Duration("idle-timeout", 0, "exit after this long without REST API requests, e.g. 10m (0 = run forever)")
+	pairPhone := flag.String("pair-phone", os.Getenv("WHATSAPP_PAIR_PHONE"), "link by phone-number code instead of QR (international format, digits only, e.g. 51987654321)")
+	flag.Parse()
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -795,12 +875,13 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
 	}
+	logger.Infof("Using store %s, REST API port %d", storeDir, *port)
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:"+filepath.Join(storeDir, "whatsapp.db")+"?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
@@ -848,8 +929,15 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 
+		case *events.OfflineSyncCompleted:
+			// Messages queued while we were offline have now been delivered
+			logger.Infof("Offline sync completed (%d items)", v.Count)
+			offlineSynced.Store(true)
+
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			// Exit so the service manager restarts us with a fresh QR code
+			os.Exit(1)
 		}
 	})
 
@@ -866,12 +954,29 @@ func main() {
 			return
 		}
 
-		// Print QR code for pairing with phone
+		// Print QR code (or a phone-number pairing code) for pairing with phone
+		pairCodeRequested := false
 		for evt := range qrChan {
 			if evt.Event == "code" {
+				if *pairPhone != "" {
+					if !pairCodeRequested {
+						pairCodeRequested = true
+						code, err := client.PairPhone(context.Background(), *pairPhone, true, whatsmeow.PairClientChrome, "Chrome (Mac OS)")
+						if err != nil {
+							logger.Errorf("Failed to request pairing code: %v", err)
+							return
+						}
+						fmt.Printf("\nPAIRING CODE: %s\nOn the phone: WhatsApp > Linked devices > Link a device > Link with phone number instead, then enter the code.\n", code)
+					}
+					continue
+				}
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				// Also publish it as a self-refreshing web page, for when the terminal
+				// isn't visible (e.g. running as a background service)
+				writeQRPage(evt.Code)
 			} else if evt.Event == "success" {
+				writeQRPage("")
 				connected <- true
 				break
 			}
@@ -906,7 +1011,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, *port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -914,8 +1019,26 @@ func main() {
 
 	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
 
-	// Wait for termination signal
-	<-exitChan
+	// On-demand mode: shut down when nobody has used the API for a while
+	idleChan := make(chan struct{})
+	if *idleTimeout > 0 {
+		touchActivity()
+		go func() {
+			for range time.Tick(30 * time.Second) {
+				if time.Since(time.Unix(lastActivity.Load(), 0)) >= *idleTimeout {
+					close(idleChan)
+					return
+				}
+			}
+		}()
+	}
+
+	// Wait for termination signal or idle timeout
+	select {
+	case <-exitChan:
+	case <-idleChan:
+		fmt.Printf("Idle for %s, shutting down (will be started again when needed)\n", *idleTimeout)
+	}
 
 	fmt.Println("Disconnecting...")
 	// Disconnect client

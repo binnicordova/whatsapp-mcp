@@ -3,12 +3,44 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
+import sys
 import requests
 import json
 import audio
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+from contextlib import contextmanager
+import contextvars
+from accounts_config import Account, resolve_account
+
+# Every query/send goes to the account selected for the current tool call
+# (see use_account); with none selected, the default account is used.
+_current_account: contextvars.ContextVar = contextvars.ContextVar("whatsapp_account", default=None)
+
+
+@contextmanager
+def use_account(ref: Optional[str], need_bridge: bool = False):
+    """Run the enclosed calls against the account named by ref (name, phone or display name).
+
+    Starts the account's bridge on demand. need_bridge=True (sending, downloading) fails if it
+    can't start; reads fall back to the messages already stored.
+    """
+    acct = resolve_account(ref)
+    try:
+        acct.ensure_running()
+    except Exception as e:
+        if need_bridge:
+            raise
+        print(f"[whatsapp-mcp] {e} (serving stored messages)", file=sys.stderr)
+    token = _current_account.set(acct)
+    try:
+        yield _current_account.get()
+    finally:
+        _current_account.reset(token)
+
+
+def _account() -> Account:
+    return _current_account.get() or resolve_account(None)
+
 
 @dataclass
 class Message:
@@ -49,7 +81,7 @@ class MessageContext:
 
 def get_sender_name(sender_jid: str) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         # First try matching by exact JID
@@ -135,7 +167,7 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         # Build base query
@@ -230,7 +262,7 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         # Get the target message first
@@ -325,7 +357,7 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         # Build base query
@@ -393,7 +425,7 @@ def list_chats(
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
@@ -441,7 +473,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         page: Page number for pagination (default 0)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -486,7 +518,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 def get_last_interaction(jid: str) -> str:
     """Get most recent message involving the contact."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -535,7 +567,7 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         query = """
@@ -583,7 +615,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     """Get chat metadata by sender phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(_account().messages_db)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -628,7 +660,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
         if not recipient:
             return False, "Recipient must be provided"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+        url = f"{_account().api_url}/send"
         payload = {
             "recipient": recipient,
             "message": message,
@@ -662,7 +694,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+        url = f"{_account().api_url}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
@@ -702,7 +734,7 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+        url = f"{_account().api_url}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
@@ -735,7 +767,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         The local file path if download was successful, None otherwise
     """
     try:
-        url = f"{WHATSAPP_API_BASE_URL}/download"
+        url = f"{_account().api_url}/download"
         payload = {
             "message_id": message_id,
             "chat_jid": chat_jid
